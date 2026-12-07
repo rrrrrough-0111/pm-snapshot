@@ -40,7 +40,8 @@ def get(params):
             return data
         except urllib.error.HTTPError as error:
             if error.code not in (429, 500, 502, 503, 504) or attempt == 2:
-                raise
+                body = error.read()[:200].decode("utf-8", "replace").replace("\n", " ")
+                raise RuntimeError(f"HTTP {error.code} for {url}: {body}") from None
         except (urllib.error.URLError, OSError, ValueError):
             if attempt == 2:
                 raise
@@ -98,17 +99,17 @@ def main(out_dir):
             take(get({**base, "limit": PAGE, "offset": page * PAGE}), "top")
             ok += 1
         except Exception as error:  # the top list is required; tags are optional
-            print(f"top page {page} failed: {error}", file=sys.stderr)
+            print(f"::error::top page {page} failed: {error}")
             failed.append(f"top:{page}")
         time.sleep(0.5)
     if "top:0" in failed:
-        sys.exit("top list unavailable")
+        sys.exit("::error::top list unavailable")
     for tag in TAGS:
         try:
             take(get({**base, "limit": PER_TAG, "tag_slug": tag}), "tag:" + tag)
             ok += 1
         except Exception as error:
-            print(f"tag {tag} failed: {error}", file=sys.stderr)
+            print(f"::warning::tag {tag} failed: {error}")
             failed.append("tag:" + tag)
         time.sleep(0.5)
 
@@ -119,7 +120,7 @@ def main(out_dir):
         rows.append(row)
     rows.sort(key=lambda e: number(e.get("volume24hr")), reverse=True)
     if len(rows) < MIN_EVENTS:
-        sys.exit(f"only {len(rows)} events; not publishing")
+        sys.exit(f"::error::only {len(rows)} events; not publishing")
 
     payload = {
         "schema": "pm-snapshot/1",
