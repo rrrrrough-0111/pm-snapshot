@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+"""Hourly snapshot of public Polymarket market data (Gamma API).
+
+Writes into OUT_DIR:
+  latest.json        open events (top by 24h volume, plus a few topic tags), trimmed to scalar fields
+  sample-event.json  the first event exactly as the API returned it, for schema checks
+
+Standard library only. Exits non-zero (and writes nothing) when the snapshot looks broken,
+so the previous good snapshot stays published.
+"""
+import json
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+API = "https://gamma-api.polymarket.com/events"
+UA = "pm-snapshot/1.0"
+TOP_PAGES, PAGE = 3, 100          # top 300 open events by 24h volume
+TAGS = ["economy", "fed", "fed-rates", "inflation", "recession", "tariffs", "trade-war", "geopolitics",
+        "china", "oil", "middle-east", "ukraine", "politics", "crypto", "stocks", "business", "finance", "ai"]
+PER_TAG = 50
+MARKETS_PER_EVENT = 40
+MIN_EVENTS = 50
+DROP = {"description", "image", "icon", "imageOptimized", "iconOptimized", "featuredImage", "resolutionSource"}
+TEXT_LIMIT = 300
+
+
+def get(params):
+    url = API + "?" + urllib.parse.urlencode(params)
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json"}), timeout=30) as r:
+                data = json.load(r)
+            if not isinstance(data, list):
+                raise ValueError("expected a list, got " + type(data).__name__)
+            return data
+        except urllib.error.HTTPError as error:
+            if error.code not in (429, 500, 502, 503, 504) or attempt == 2:
+                raise
+        except (urllib.error.URLError, OSError, ValueError):
+            if attempt == 2:
+                raise
+        time.sleep(3 * (attempt + 1))
+
+
+def scalars(item):
+    out = {}
+    for key, value in item.items():
+        if key in DROP:
+            continue
+        if isinstance(value, str):
+            out[key] = value if len(value) <= TEXT_LIMIT else value[:TEXT_LIMIT] + "…"
+        elif value is None or isinstance(value, (bool, int, float)):
+            out[key] = value
+    return out
+
+
+def number(value):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def trim(event):
+    out = scalars(event)
+    out["tags"] = [{k: tag.get(k) for k in ("id", "label", "slug")} for tag in event.get("tags") or [] if isinstance(tag, dict)]
+    markets = [m for m in event.get("markets") or [] if isinstance(m, dict) and not m.get("closed")]
+    markets.sort(key=lambda m: number(m.get("volume24hr")) or number(m.get("volume")), reverse=True)
+    out["marketCount"] = len(markets)
+    out["markets"] = [scalars(m) for m in markets[:MARKETS_PER_EVENT]]
+    return out
+
+
+def main(out_dir):
+    base = {"active": "true", "closed": "false", "archived": "false", "order": "volume24hr", "ascending": "false"}
+    events, via, failed, ok, sample = {}, {}, [], 0, None
+
+    def take(rows, reason):
+        nonlocal sample
+        for event in rows:
+            key = str(event.get("id") or event.get("slug") or "")
+            if not key:
+                continue
+            if sample is None:
+                sample = event
+            events.setdefault(key, event)
+            via.setdefault(key, [])
+            if reason not in via[key]:
+                via[key].append(reason)
+
+    for page in range(TOP_PAGES):
+        try:
+            take(get({**base, "limit": PAGE, "offset": page * PAGE}), "top")
+            ok += 1
+        except Exception as error:  # the top list is required; tags are optional
+            print(f"top page {page} failed: {error}", file=sys.stderr)
+            failed.append(f"top:{page}")
+        time.sleep(0.5)
+    if "top:0" in failed:
+        sys.exit("top list unavailable")
+    for tag in TAGS:
+        try:
+            take(get({**base, "limit": PER_TAG, "tag_slug": tag}), "tag:" + tag)
+            ok += 1
+        except Exception as error:
+            print(f"tag {tag} failed: {error}", file=sys.stderr)
+            failed.append("tag:" + tag)
+        time.sleep(0.5)
+
+    rows = []
+    for key, event in events.items():
+        row = trim(event)
+        row["via"] = via[key]
+        rows.append(row)
+    rows.sort(key=lambda e: number(e.get("volume24hr")), reverse=True)
+    if len(rows) < MIN_EVENTS:
+        sys.exit(f"only {len(rows)} events; not publishing")
+
+    payload = {
+        "schema": "pm-snapshot/1",
+        "source": API,
+        "fetchedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "requests": {"ok": ok, "failed": failed},
+        "events": rows,
+    }
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "latest.json").write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    (out / "sample-event.json").write_text(json.dumps(sample, ensure_ascii=False, indent=1), encoding="utf-8")
+    print(f"{len(rows)} events, {sum(len(e['markets']) for e in rows)} markets, {ok} requests ok, failed={failed or '-'}")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1] if len(sys.argv) > 1 else "out")
