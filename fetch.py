@@ -2,7 +2,7 @@
 """Hourly snapshot of public Polymarket market data (Gamma API).
 
 Writes into OUT_DIR:
-  latest.json        open events (top by 24h volume, plus a few topic tags), trimmed to scalar fields
+  latest.json        open events (top by 24h volume, plus a few topic tags), trimmed to the fields below
   sample-event.json  the first event exactly as the API returned it, for schema checks
 
 Standard library only. Exits non-zero (and writes nothing) when the snapshot looks broken,
@@ -21,12 +21,17 @@ from pathlib import Path
 API = "https://gamma-api.polymarket.com/events"
 UA = "pm-snapshot/1.0"
 TOP_PAGES, PAGE = 3, 100          # top 300 open events by 24h volume
-TAGS = ["economy", "fed", "fed-rates", "inflation", "recession", "tariffs", "trade-war", "geopolitics",
-        "china", "oil", "middle-east", "ukraine", "politics", "crypto", "stocks", "business", "finance", "ai"]
+TAGS = ["economy", "fed", "fed-rates", "inflation", "cpi", "macro-indicators", "recession", "tariffs", "trade",
+        "geopolitics", "china", "oil", "shipping", "middle-east", "ukraine", "politics", "crypto", "stocks", "equities",
+        "business", "finance", "ai", "big-tech"]
 PER_TAG = 50
-MARKETS_PER_EVENT = 40
+MARKETS_PER_EVENT = 20             # union of the most traded and the highest-priced open markets
 MIN_EVENTS = 50
-DROP = {"description", "image", "icon", "imageOptimized", "iconOptimized", "featuredImage", "resolutionSource"}
+EVENT_FIELDS = ("id", "slug", "title", "startDate", "endDate", "volume", "volume24hr", "volume1wk", "volume1mo",
+                "liquidity", "openInterest", "negRisk", "seriesSlug", "commentCount", "closed", "active")
+MARKET_FIELDS = ("id", "question", "groupItemTitle", "outcomes", "outcomePrices", "lastTradePrice", "bestBid", "bestAsk",
+                 "oneHourPriceChange", "oneDayPriceChange", "oneWeekPriceChange", "oneMonthPriceChange",
+                 "volumeNum", "volume24hr", "volume1wk", "liquidityNum", "endDate", "acceptingOrders", "active", "closed")
 TEXT_LIMIT = 300
 
 
@@ -54,15 +59,15 @@ def get(params):
         time.sleep(3 * (attempt + 1))
 
 
-def scalars(item):
+def pick(item, fields):
     out = {}
-    for key, value in item.items():
-        if key in DROP:
-            continue
+    for key in fields:
+        value = item.get(key)
         if isinstance(value, str):
             out[key] = value if len(value) <= TEXT_LIMIT else value[:TEXT_LIMIT] + "…"
         elif value is None or isinstance(value, (bool, int, float)):
-            out[key] = value
+            if value is not None:
+                out[key] = value
     return out
 
 
@@ -73,13 +78,29 @@ def number(value):
         return 0.0
 
 
+def yes_price(market):
+    try:
+        return number(json.loads(market.get("outcomePrices") or "[]")[0])
+    except (ValueError, IndexError, TypeError):
+        return 0.0
+
+
 def trim(event):
-    out = scalars(event)
-    out["tags"] = [{k: tag.get(k) for k in ("id", "label", "slug")} for tag in event.get("tags") or [] if isinstance(tag, dict)]
+    out = pick(event, EVENT_FIELDS)
+    out["tags"] = [tag.get("slug") for tag in event.get("tags") or [] if isinstance(tag, dict) and tag.get("slug")]
     markets = [m for m in event.get("markets") or [] if isinstance(m, dict) and not m.get("closed")]
-    markets.sort(key=lambda m: number(m.get("volume24hr")) or number(m.get("volume")), reverse=True)
+    half = MARKETS_PER_EVENT // 2
+    traded = sorted(markets, key=lambda m: number(m.get("volume24hr")) or number(m.get("volumeNum")), reverse=True)
+    priced = sorted(markets, key=yes_price, reverse=True)
+    keep, seen = [], set()
+    for m in traded[:half] + priced[:half] + traded[half:]:
+        if len(keep) >= MARKETS_PER_EVENT:
+            break
+        if id(m) not in seen:
+            seen.add(id(m))
+            keep.append(m)
     out["marketCount"] = len(markets)
-    out["markets"] = [scalars(m) for m in markets[:MARKETS_PER_EVENT]]
+    out["markets"] = [pick(m, MARKET_FIELDS) for m in keep]
     return out
 
 
