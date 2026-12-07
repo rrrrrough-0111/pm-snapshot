@@ -8,6 +8,7 @@ Writes into OUT_DIR:
 Standard library only. Exits non-zero (and writes nothing) when the snapshot looks broken,
 so the previous good snapshot stays published.
 """
+import gzip
 import json
 import sys
 import time
@@ -33,8 +34,13 @@ def get(params):
     url = API + "?" + urllib.parse.urlencode(params)
     for attempt in range(3):
         try:
-            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json"}), timeout=30) as r:
-                data = json.load(r)
+            # Large /events pages are served gzip-only (HTTP 406 without Accept-Encoding: gzip).
+            headers = {"User-Agent": UA, "Accept": "application/json", "Accept-Encoding": "gzip"}
+            with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=30) as r:
+                raw = r.read()
+                if r.headers.get("Content-Encoding", "").lower() == "gzip" or raw[:2] == b"\x1f\x8b":
+                    raw = gzip.decompress(raw)
+            data = json.loads(raw)
             if not isinstance(data, list):
                 raise ValueError("expected a list, got " + type(data).__name__)
             return data
