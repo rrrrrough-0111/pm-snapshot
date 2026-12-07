@@ -2,7 +2,8 @@ name: snapshot
 
 on:
   schedule:
-    - cron: "23 * * * *"     # hourly; GitHub may start scheduled runs late
+    - cron: "23 * * * *"     # twice an hour: GitHub starts scheduled runs late and drops some under load
+    - cron: "53 * * * *"
   workflow_dispatch:
   push:
     branches: [main]
