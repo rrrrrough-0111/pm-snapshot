@@ -1,0 +1,50 @@
+name: snapshot
+
+on:
+  schedule:
+    - cron: "23 * * * *"     # twice an hour: GitHub starts scheduled runs late and drops some under load
+    - cron: "53 * * * *"
+  workflow_dispatch:
+  push:
+    # `tick` is force-pushed (one commit, main's tree) by a job on the owner's computer before the 08:30 and 21:00
+    # editions, because the scheduled runs above are not reliable.
+    branches: [main, tick]
+
+permissions:
+  contents: write            # force-push the data branch
+  actions: write             # keep the schedule enabled
+
+concurrency:
+  group: snapshot
+  cancel-in-progress: false
+
+jobs:
+  snapshot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Fetch
+        run: python3 fetch.py "$RUNNER_TEMP/out"
+
+      - name: Publish to the data branch (one commit, replaced each run)
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -q --orphan snapshot
+          git rm -rq --cached .
+          git clean -fdxq
+          cp "$RUNNER_TEMP"/out/* .
+          git add latest.json sample-event.json
+          git commit -qm "snapshot $(date -u +%Y-%m-%dT%H:%MZ)"
+          git push -qf origin HEAD:refs/heads/data
+
+      # Scheduled workflows in public repositories are disabled after 60 days without repository activity.
+      - name: Keep the schedule enabled
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          curl -fsS -X PUT -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/snapshot.yml/enable" || true
